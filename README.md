@@ -1,619 +1,490 @@
-# Build Review Scripts
+# Build Review Scripts v3
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)](/Mr-Whiskerss/Build_Review_Auto_Scripts/blob/main)
-[![Maintenance](https://img.shields.io/badge/Maintained-Yes-green.svg)](/Mr-Whiskerss/Build_Review_Auto_Scripts/blob/main)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-3.0.0-informational.svg)](#whats-new-in-v3)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-blue.svg)](#scripts-included)
 
-Automated security configuration assessment scripts for Windows, Linux, and macOS systems. Based on CIS Benchmarks, DISA STIGs, and industry best practices.
+Automated security configuration reviews for Windows, Linux and macOS hosts. The checks are based on CIS Benchmarks, DISA STIGs and findings that come up repeatedly in real build reviews. Each script produces a report you can paste straight into a penetration test write-up, plus optional JSON, CSV and HTML exports.
 
-> **For authorised security assessments only.** Always obtain proper written authorisation before running these scripts on any system.
+> **For authorised security assessments only.** Get written permission before you run these scripts on any system.
 
 ---
 
 ## Table of Contents
 
-- [Overview](#overview)
-- [Features](#features)
-- [Scripts Included](#scripts-included)
+- [What's new in v3](#whats-new-in-v3)
+- [Scripts included](#scripts-included)
 - [Requirements](#requirements)
-- [Installation](#installation)
+- [Quick start](#quick-start)
 - [Usage](#usage)
-  - [Linux Build Review](#linux-build-review)
-  - [Windows Build Review (PowerShell)](#windows-build-review-powershell)
-  - [Windows Build Review (Batch)](#windows-build-review-batch)
-  - [macOS Security Audit](#macos-security-audit)
-- [Assessment Coverage](#assessment-coverage)
-- [Output Format](#output-format)
-- [Severity Ratings](#severity-ratings)
-- [Sample Output](#sample-output)
-- [Integration with Reporting](#integration-with-reporting)
+  - [Linux](#linux-build-review)
+  - [Windows (PowerShell)](#windows-build-review-powershell)
+  - [Windows (launcher)](#windows-launcher)
+  - [macOS](#macos-security-audit)
+- [Output](#output)
+- [Severity ratings](#severity-ratings)
+- [Exit codes and CI use](#exit-codes-and-ci-use)
+- [Assessment coverage](#assessment-coverage)
+- [After the assessment](#after-the-assessment)
 - [Contributing](#contributing)
 - [Disclaimer](#disclaimer)
 - [License](#license)
 
 ---
 
-## Overview
+## What's new in v3
 
-These scripts automate the manual configuration review phase of a security build review / hardening assessment. They enumerate system configuration, identify security misconfigurations, and produce output suitable for inclusion in penetration testing reports.
+All three scripts are now at **v3.0.0** and work the same way.
 
-The scripts are designed to:
+**Consistent across every platform**
+- **Finding IDs.** Every finding gets a stable ID: `LNX-001`, `WIN-001` or `MAC-001`.
+- **One severity scale.** `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `CHECK`, `PASS` and `INFO`. `CHECK` means "verify this manually" and replaces the old macOS `ERROR`.
+- **Exports.** Add JSON, CSV or a self-contained HTML report with `--json`, `--csv`, `--html` or `--all-formats` (`-Json`, `-Csv`, `-HTMLReport` or `-AllFormats` on Windows). The HTML report has severity cards, filter buttons and a search box.
+- **Exit codes.** `0` means no Critical or High findings, `1` means High findings and `2` means Critical findings, so the scripts can gate CI pipelines.
+- **Output options.** `-o` / `-OutputPath` takes a file or a directory. Quiet mode writes report files only.
+- **Report protection.** Reports are created readable only by their owner, because they contain sensitive data. When a script runs under `sudo`, the reports belong to the invoking user.
+- **Summary.** The end of each run lists every Critical and High finding with its ID.
+- **CSV safety.** CSV exports guard against formula injection.
 
-- Run without installing additional dependencies
-- Produce consistent, parseable output
-- Highlight findings by severity
-- Cover common critical/high findings from CIS benchmarks and real-world assessments
+**Linux (`linux-build-review.sh`, previously v1.0.0)**
+- **Accuracy fixes.**
+  - SSH settings come from `sshd -T`, so `Include` files and defaults are respected. The fallback parser uses sshd's first-match-wins rule.
+  - The MySQL check no longer reports root as passwordless just because a `~/.my.cnf` exists.
+- **New: OS end-of-life.** Date-based checks for Ubuntu, Debian, CentOS, RHEL clones and Amazon Linux.
+- **New: privilege escalation.**
+  - sudo version ranges for CVE-2021-3156 (Baron Samedit), CVE-2023-22809, CVE-2025-32462 and CVE-2025-32463.
+  - pkexec (PwnKit, CVE-2021-4034).
+  - GTFOBins SUID binaries and file capabilities.
+  - Writable systemd units and library paths, and container runtime sockets.
+- **New: credential exposure.**
+  - Unencrypted SSH private keys.
+  - Cloud, container and tool credential files.
+  - Secrets in shell history and configuration files.
+- **New: other coverage.**
+  - Mount options, kernel hardening sysctls, CPU vulnerability mitigations and bootloader passwords.
+  - IPv6-aware firewall checks.
+  - Externally exposed sensitive ports, including an unauthenticated Docker API on 2375.
+- **Speed.** One filesystem pass replaces several. `--quick` skips it, and `--skip-updates` skips the package update check.
+
+**Windows (`Windows-Build-Review.ps1`, previously v1.0.0)**
+- **New: OS support status.** Build-based end-of-life tables for Windows Server, Windows 10 (including LTSC) and Windows 11.
+- **Policy-aware settings.**
+  - Password and lockout policy is read with `secedit`, and the audit policy is parsed from `auditpol /backup`, so results don't depend on the display language.
+  - RDP and WinRM checks read Group Policy as well as local settings.
+- **New: credential protection.** LSA protection (RunAsPPL 1 and 2), Credential Guard, HVCI and stored autologon passwords.
+- **New: network protocols.** SMB server and client signing, LLMNR, NetBIOS, mDNS and WPAD, and legacy SCHANNEL protocols.
+- **New: Defender detail.** Tamper Protection, ASR rules and overly broad exclusions. Defender being passive is no longer reported as a failure when a third-party AV is installed.
+- **Privilege escalation.**
+  - Service binary, folder and service ACL (SDDL) permissions.
+  - Unquoted service paths, only when an intermediate folder is writable.
+  - Scheduled tasks, writable machine PATH entries, Run keys and AlwaysInstallElevated for every loaded user hive.
+- **New: credential exposure.** HiveNightmare, unattend files, PowerShell history, profile credential files, WinSCP, KeePass, `web.config` and Windows LAPS as well as legacy LAPS.
+- **New: security features.** Application control (AppLocker and WDAC), PowerShell Constrained Language Mode and PowerShell v2, Sysmon, log forwarding and SmartScreen.
+- **Behaviour changes.**
+  - `Clear-Host` was removed, so the console history survives.
+  - Reports no longer land in `C:\Windows\System32` when the script runs from an elevated prompt.
+
+**Windows launcher (`Run-Windows-Build-Review.bat`)**
+- Arguments are forwarded to the PowerShell script, including through the UAC elevation prompt.
+- The launcher checks that the `.ps1` file is present and runs from its own folder.
+- It explains the exit code and passes it back. Set `NOPAUSE=1` for unattended use.
+
+**macOS (`macos_security_audit.sh`, previously `macos_security_auditv2.sh` v2.0.0)**
+- **New: support status.** macOS 13 and older are reported as unsupported.
+- **New: login window.** Name and password fields, password hints, login banner and console access.
+- **New: other checks.** Network time sync and the sudo CVE checks.
+- **New: credential exposure.** Unencrypted SSH keys, cloud credentials and secrets in shell history.
+- **Compatibility.** Runs on the bash 3.2 that ships with macOS. No Homebrew bash needed.
 
 ---
 
-## Features
-
-- ✅ **No dependencies** — Uses native OS commands only
-- ✅ **Severity-rated findings** — Critical, High, Medium, Low, Pass, Info
-- ✅ **Report-ready output** — Clean text output for copy/paste into reports
-- ✅ **Comprehensive coverage** — 10+ assessment phases per script
-- ✅ **Graceful degradation** — Works with reduced privileges (with limited checks)
-- ✅ **Cross-platform** — Separate scripts for Windows, Linux, and macOS
-- ✅ **Multiple formats** — PowerShell, Batch, and Bash versions available
-
----
-
-## Scripts Included
+## Scripts included
 
 | Script | Platform | Description |
 |--------|----------|-------------|
-| `linux-build-review.sh` | Linux | Bash script for Linux/Unix systems |
-| `Windows-Build-Review.ps1` | Windows | PowerShell script with HTML report option |
-| `Windows-Build-Review.bat` | Windows | Batch script for restricted environments |
-| `macos_security_audit.sh` | macOS | Bash script for macOS endpoints |
+| `linux-build-review.sh` | Linux | Bash script with 12 assessment phases |
+| `Windows-Build-Review.ps1` | Windows | PowerShell script with 10 assessment phases |
+| `Run-Windows-Build-Review.bat` | Windows | Double-click launcher that elevates and runs the PowerShell script |
+| `macos_security_audit.sh` | macOS | Bash script with 17 assessment sections |
 
 ---
 
 ## Requirements
 
-### Linux
+| Platform | Requirements | Tested on |
+|----------|--------------|-----------|
+| Linux | Bash 4.0+ and GNU coreutils/findutils. Root is recommended. | Ubuntu 18.04+, Debian 10+, RHEL/Rocky/Alma 8+, CentOS 7, Amazon Linux 2/2023 |
+| Windows | PowerShell 5.1 or 7.x. Run as Administrator for full coverage. | Windows 10/11, Windows Server 2016–2025 |
+| macOS | The built-in `/bin/bash` 3.2. Run with sudo for full coverage. | macOS 12 Monterey to macOS 26 Tahoe, Intel and Apple Silicon |
 
-- Bash 4.0+
-- Root/sudo access recommended (some checks require elevated privileges)
-- Tested on: Ubuntu 18.04+, Debian 10+, RHEL/CentOS 7+, Amazon Linux 2
-
-### Windows
-
-- Windows Server 2012 R2+ or Windows 8.1+
-- PowerShell 5.1+ (for `.ps1` script)
-- Administrator privileges recommended
-- Tested on: Windows Server 2016/2019/2022, Windows 10/11
-
-### macOS
-
-- macOS 10.15 (Catalina) or later
-- Bash shell
-- Root/sudo access recommended (some checks require elevated privileges)
-- Tested on: macOS Catalina, Big Sur, Monterey, Ventura, Sonoma, Sequoia
+None of the scripts install anything or need network access. The one exception is the optional package and update checks, which you can skip.
 
 ---
 
-## Installation
-
-### Option 1: Clone the Repository
-
-```bash
-git clone https://github.com/Mr-Whiskerss/Build_Review_Auto_Scripts.git
-cd Build_Review_Auto_Scripts
-```
-
-### Option 2: Download Individual Scripts
+## Quick start
 
 ```bash
 # Linux
-curl -O https://raw.githubusercontent.com/Mr-Whiskerss/Build_Review_Auto_Scripts/main/linux-build-review.sh
+git clone https://github.com/Mr-Whiskerss/Build_Review_Auto_Scripts.git
+cd Build_Review_Auto_Scripts
 chmod +x linux-build-review.sh
-
-# macOS
-curl -O https://raw.githubusercontent.com/Mr-Whiskerss/Build_Review_Auto_Scripts/main/macos_security_audit.sh
-chmod +x macos_security_audit.sh
-
-# Windows (PowerShell)
-Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Mr-Whiskerss/Build_Review_Auto_Scripts/main/Windows-Build-Review.ps1" -OutFile "Windows-Build-Review.ps1"
+sudo ./linux-build-review.sh --all-formats
 ```
 
-### Option 3: Copy to Target System
+```powershell
+# Windows (elevated PowerShell)
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\Windows-Build-Review.ps1 -AllFormats
+```
 
-For air-gapped environments, simply copy the appropriate script to the target system via USB or other approved transfer method.
+```bash
+# macOS
+chmod +x macos_security_audit.sh
+sudo ./macos_security_audit.sh --all-formats
+```
+
+To copy a script to a target with no internet access, use `scp` (Linux and macOS) or `Copy-Item -ToSession` / RDP clipboard (Windows).
 
 ---
 
 ## Usage
 
-### Linux Build Review
+### Linux build review
+
+```text
+Usage: sudo linux-build-review.sh [options]
+
+  -o, --output FILE    Write the text report to FILE (or into FILE if it is a directory)
+  -q, --quiet          No terminal output; write the report files only
+      --no-color       Disable colours
+      --json           Also write findings as JSON   (<report>.json)
+      --csv            Also write findings as CSV    (<report>.csv)
+      --html           Also write an HTML report     (<report>.html)
+      --all-formats    Shorthand for --json --csv --html
+      --skip-updates   Skip the package update check
+      --quick          Skip slow filesystem-wide scans
+  -V, --version        Print the version and exit
+  -h, --help           Show this help message
+```
 
 ```bash
-# Basic usage (outputs to current directory)
-sudo ./linux-build-review.sh
-
-# Custom output file
-sudo ./linux-build-review.sh -o /tmp/server-review.txt
-
-# Quiet mode (no terminal output, file only)
-sudo ./linux-build-review.sh -q -o /tmp/server-review.txt
-
-# Show help
-./linux-build-review.sh -h
+sudo ./linux-build-review.sh                          # Text report in the current directory
+sudo ./linux-build-review.sh --all-formats -o /tmp/   # Text, JSON, CSV and HTML in /tmp
+sudo ./linux-build-review.sh --quick --skip-updates   # Fast run: no filesystem scan or package check
+./linux-build-review.sh                               # Unprivileged run (limited coverage)
 ```
 
-**Options:**
+The default report name is `linux-review-<host>-<timestamp>.txt`.
 
-| Option | Description |
-|--------|-------------|
-| `-o, --output <file>` | Specify output report file path |
-| `-q, --quiet` | Suppress terminal output (file only) |
-| `-h, --help` | Display help message |
-
-### Windows Build Review (PowerShell)
-
-```powershell
-# Basic usage (outputs to current directory)
-.\Windows-Build-Review.ps1
-
-# Custom output file
-.\Windows-Build-Review.ps1 -OutputPath "C:\Temp\server-review.txt"
-
-# Generate HTML report as well
-.\Windows-Build-Review.ps1 -HTMLReport
-
-# Skip privilege escalation checks
-.\Windows-Build-Review.ps1 -SkipPrivEsc
-
-# Combined options
-.\Windows-Build-Review.ps1 -OutputPath "C:\Temp\review.txt" -HTMLReport
-```
-
-**Parameters:**
+### Windows build review (PowerShell)
 
 | Parameter | Description |
 |-----------|-------------|
-| `-OutputPath <string>` | Specify output report file path |
-| `-HTMLReport` | Generate an HTML report in addition to text |
-| `-SkipPrivEsc` | Skip privilege escalation analysis phase |
-
-**Execution Policy Note:**
-If you encounter execution policy restrictions:
+| `-OutputPath <path>` | File or directory for the text report. The default is the script folder. |
+| `-HTMLReport` | Also write an HTML report |
+| `-Json` | Also write findings as JSON |
+| `-Csv` | Also write findings as CSV |
+| `-AllFormats` | Shorthand for `-Json -Csv -HTMLReport` |
+| `-SkipPrivEsc` | Skip phase 8 (privilege escalation) |
+| `-SkipUpdates` | Skip the slow Windows Update search for pending updates |
+| `-SkipSysvol` | Skip the SYSVOL Group Policy Preference password search on domain-joined hosts |
+| `-Quiet` | No console output; write report files only |
 
 ```powershell
-# Option 1: Bypass for single execution
-powershell -ExecutionPolicy Bypass -File .\Windows-Build-Review.ps1
-
-# Option 2: Unblock the file
-Unblock-File .\Windows-Build-Review.ps1
+.\Windows-Build-Review.ps1
+.\Windows-Build-Review.ps1 -OutputPath C:\Reviews\ -AllFormats
+.\Windows-Build-Review.ps1 -SkipUpdates -SkipSysvol -Quiet -Json
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows-Build-Review.ps1 -AllFormats
 ```
 
-### Windows Build Review (Batch)
+The default report name is `Windows-Review-<host>-<timestamp>.txt`.
 
-```batch
-REM Basic usage
-Windows-Build-Review.bat
+### Windows launcher
 
-REM Custom output file
-Windows-Build-Review.bat C:\Temp\server-review.txt
+Double-click `Run-Windows-Build-Review.bat`, or run it from `cmd.exe`. The launcher:
+
+1. Checks that `Windows-Build-Review.ps1` is in the same folder.
+2. Prompts for elevation if needed. If you decline, it continues with limited coverage.
+3. Runs the script with `-ExecutionPolicy Bypass` and passes on any arguments you gave it.
+4. Explains the exit code and returns it.
+
+```bat
+Run-Windows-Build-Review.bat
+Run-Windows-Build-Review.bat -AllFormats -OutputPath C:\Reviews\
+set NOPAUSE=1 && Run-Windows-Build-Review.bat -Quiet -Json
 ```
 
-> **Tip:** Use the batch version when PowerShell is restricted, blocked by AppLocker, or running in Constrained Language Mode.
+> The PowerShell script replaces the old standalone `Windows-Build-Review.bat`. On hosts where PowerShell is blocked, use PowerShell 7 portable (`pwsh.exe`), or collect the data manually.
 
-### macOS Security Audit
+### macOS security audit
+
+```text
+Usage: sudo macos_security_audit.sh [options]
+
+  -o, --output FILE    Write the text report to FILE (or into FILE if it is a directory)
+  -q, --quiet          No terminal output; write the report files only
+      --no-color       Disable colours only
+      --json           Also write findings as JSON   (<report>.json)
+      --csv            Also write findings as CSV    (<report>.csv)
+      --html           Also write an HTML report     (<report>.html)
+      --all-formats    Shorthand for --json --csv --html
+      --skip-updates   Skip the slow softwareupdate -l check
+  -V, --version        Print the version and exit
+  -h, --help           Show this help message
+```
 
 ```bash
-# Basic usage (outputs to macos_audit_TIMESTAMP.txt)
 sudo ./macos_security_audit.sh
-
-# Custom output file
-sudo ./macos_security_audit.sh -o /tmp/macos-review.txt
-
-# Quiet mode (no colours/banner)
-sudo ./macos_security_audit.sh -q -o /tmp/macos-review.txt
-
-# Show help
-./macos_security_audit.sh -h
+sudo ./macos_security_audit.sh --all-formats -o ~/Desktop/
+sudo ./macos_security_audit.sh -q --json --skip-updates
 ```
 
-**Options:**
+The default report name is `macos_audit_<host>_<timestamp>.txt`.
 
-| Option | Description |
-|--------|-------------|
-| `-o, --output <file>` | Specify output report file path |
-| `-q, --quiet` | Suppress banner and colours |
-| `-h, --help` | Display help message |
+> Without sudo, the TCC database, FileVault details, firewall settings and some user checks are reported as `CHECK`.
 
 ---
 
-## Assessment Coverage
+## Output
 
-### Linux Script Phases
+Every run writes a plain-text report without colour codes. Exports use the same base name:
 
-| Phase | Description | Key Checks |
-|-------|-------------|------------|
-| 1 | System Information | OS version, kernel, services, listening ports |
-| 2 | User & Authentication | UID 0 accounts, SSH config, sudo, password policy |
-| 3 | Filesystem & Permissions | SUID/SGID, world-writable files, sensitive file perms |
-| 4 | Network Configuration | IP forwarding, ICMP redirects, firewall rules |
-| 5 | Logging & Auditing | auditd, syslog, remote logging |
-| 6 | PAM & Password Policy | pwquality, faillock, password hashing |
-| 7 | Kernel & Boot Security | SELinux/AppArmor, GRUB password, Secure Boot |
-| 8 | Credential Exposure | SSH keys, AWS creds, history files, config files |
-| 9 | Cron & Scheduled Tasks | System/user crontabs, systemd timers |
-| 10 | Third-Party Services | Web servers, databases, Docker |
-
-### Windows Script Phases
-
-| Phase | Description | Key Checks |
-|-------|-------------|------------|
-| 1 | Patch Level | OS version, hotfixes, pending updates, installed software |
-| 2 | User & Account Review | Local users, groups, password policy, admin accounts |
-| 3 | Remote Access | RDP (NLA, encryption), WinRM, SSH |
-| 4 | Security Configuration | WDigest, LSA Protection, Credential Guard, SMB, LLMNR, UAC |
-| 5 | Windows Firewall | Profile status, inbound rules, RDP exposure |
-| 6 | Antivirus & EDR | Defender status, real-time protection, MDE, third-party AV |
-| 7 | Audit & Logging | Audit policy, event logs, PowerShell logging |
-| 8 | Privilege Escalation | AlwaysInstallElevated, unquoted paths, modifiable services |
-| 9 | Credential Exposure | Unattend.xml, GPP passwords, PS history, LAPS |
-| 10 | Security Features | BitLocker, Secure Boot, AppLocker/WDAC, CLM |
-
-### macOS Script Phases
-
-| Phase | Description | Key Checks |
-|-------|-------------|------------|
-| 1 | System Information | macOS version, hardware model, architecture (Intel/Apple Silicon) |
-| 2 | System Integrity Protection | SIP status, Authenticated Root, custom configurations |
-| 3 | Gatekeeper & XProtect | Gatekeeper status, XProtect version, MRT presence |
-| 4 | FileVault | Encryption status, recovery keys, secure token users |
-| 5 | User Account Security | Local users, admins, guest account, auto-login, root status, password policy, screen lock |
-| 6 | Firewall | Application firewall, stealth mode, logging, allowed apps |
-| 7 | Network Configuration | Listening services, SSH, screen/file sharing, Remote Apple Events, Bluetooth |
-| 8 | Remote Management | MDM enrollment, configuration profiles, ARD status |
-| 9 | Application Security | Non-Apple kexts, system extensions, launch daemons/agents, unsigned apps |
-| 10 | Privacy & TCC | Full Disk Access, Accessibility, Screen Recording permissions, Siri, analytics |
-| 11 | Security Software | EDR/AV detection (CrowdStrike, Carbon Black, SentinelOne, Defender, etc.) |
-| 12 | Firmware & Hardware | Secure Boot policy, firmware password, T2/Apple Silicon, Activation Lock |
-| 13 | Logging & Auditing | Audit configuration, auditd status, unified logging |
-| 14 | Privilege Escalation | SUID binaries, NOPASSWD sudoers, world-writable directories |
-| 15 | Software Updates | Auto-update settings, critical updates, available updates |
-
----
-
-## Output Format
-
-All scripts produce findings in a consistent format:
-
-```
-[SEVERITY] Finding Title
-    Additional details or evidence
+```text
+linux-review-web01-20261201_103000.txt     # Full console output
+linux-review-web01-20261201_103000.json    # Machine-readable findings
+linux-review-web01-20261201_103000.csv     # One row per finding (Excel / Sheets)
+linux-review-web01-20261201_103000.html    # Self-contained, filterable report
 ```
 
-Example:
+### Text report
 
-```
-[CRITICAL] WDigest Authentication Enabled
-    Cleartext credentials stored in LSASS memory
+```text
+================================================================================
+ PHASE 3: USER AND AUTHENTICATION REVIEW
+================================================================================
 
-[HIGH] SSH Root Login Permitted
-    PermitRootLogin is set to 'yes'
+--- 3.3 SSH Server Configuration ---
 
-[PASS] SMBv1 protocol is disabled
-```
+[PASS] PermitRootLogin is no
+[MEDIUM] SSH password authentication is enabled
+    Enforce key-based authentication
+[HIGH] NOPASSWD sudo rules present
+    Users can run commands as root without re-authenticating
+    | deploy ALL=(ALL) NOPASSWD: ALL
 
----
+================================================================================
+ ASSESSMENT SUMMARY
+================================================================================
+  Critical: 1   High: 4   Medium: 9   Low: 6   Check: 3   Pass: 41   Info: 12
+  Overall Risk: CRITICAL
 
-## Severity Ratings
-
-Findings are categorised using CVSS-aligned severity ratings:
-
-| Severity | CVSS Score | Description | Example |
-|----------|------------|-------------|---------|
-| **CRITICAL** | 9.0 – 10.0 | Immediate remediation required | Cleartext admin credentials, RCE vulnerabilities |
-| **HIGH** | 7.0 – 8.9 | Significant security risk | WDigest enabled, SSH root login, no AV |
-| **MEDIUM** | 4.0 – 6.9 | Moderate risk, should be addressed | Weak password policy, SMB signing not required |
-| **LOW** | 0.1 – 3.9 | Minor risk, best practice deviation | Banner disclosure, PS transcription disabled |
-| **INFO** | N/A | Informational, no direct risk | System enumeration data |
-| **PASS** | N/A | Security control validated | Expected secure configuration confirmed |
-| **CHECK** | N/A | Requires manual verification | Non-standard SUID binary found |
-
----
-
-## Sample Output
-
-### Linux Sample
-
-```
-╔══════════════════════════════════════════════════════════════════════════════╗
-║                       LINUX BUILD REVIEW SCRIPT                              ║
-║                              Version 1.0.0                                   ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-[*] Target Host: webserver01.example.com
-[*] Assessment Date: Mon 15 Jan 2024 10:30:00 GMT
-[*] Output File: linux-review-webserver01-20240115_103000.txt
-
-===============================================================================
- PHASE 2: USER AND AUTHENTICATION REVIEW
-===============================================================================
-
---- 2.3 SSH Configuration Review ---
-
-[PASS] PermitRootLogin: no
-[MEDIUM] SSH Password Authentication Enabled
-    Consider enforcing key-based authentication only
-[PASS] PermitEmptyPasswords: no
-[HIGH] NOPASSWD Sudo Entries Found
-    Users can execute commands as root without password
-    deploy  ALL=(ALL) NOPASSWD: ALL
+  Critical and High findings:
+  [CRITICAL] LNX-087 sudo 1.9.15p5 is vulnerable to CVE-2025-32463 (chroot)
+  [HIGH]     LNX-031 NOPASSWD sudo rules present
 ```
 
-### Windows Sample
+### JSON
 
-```
-╔══════════════════════════════════════════════════════════════════════════════╗
-║                     WINDOWS BUILD REVIEW SCRIPT                              ║
-║                           Version 1.0.0                                      ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-[*] Target Host: DC01
-[*] Assessment Date: 15/01/2024 10:30:00
-[*] Running as Administrator: True
-
-===============================================================================
- PHASE 4: SECURITY CONFIGURATION
-===============================================================================
-
---- 4.1 Credential Security ---
-
-[CRITICAL] WDigest Authentication Enabled
-    Cleartext credentials stored in LSASS memory
-[HIGH] LSA Protection (RunAsPPL) NOT Enabled
-    LSASS process not protected against credential dumping
-[PASS] LAN Manager Authentication Level: 5
-    Send NTLMv2 response only. Refuse LM & NTLM
-
-============================================
- FINDINGS SUMMARY
-============================================
- Critical: 2
- High:     5
- Medium:   8
- Low:      3
- Pass:     24
-============================================
+```json
+{
+  "tool": "linux-build-review",
+  "version": "3.0.0",
+  "host": "web01",
+  "os": "Ubuntu 24.04.1 LTS",
+  "generated": "2026-12-01T10:30:00Z",
+  "summary": { "critical": 1, "high": 4, "medium": 9, "low": 6, "check": 3, "pass": 41, "info": 12, "overall_risk": "CRITICAL" },
+  "findings": [
+    {
+      "id": "LNX-031",
+      "severity": "HIGH",
+      "section": "3.4 Sudo Configuration",
+      "title": "NOPASSWD sudo rules present",
+      "detail": "Users can run commands as root without re-authenticating",
+      "evidence": ["deploy ALL=(ALL) NOPASSWD: ALL"]
+    }
+  ]
+}
 ```
 
-### macOS Sample
-
-```
-╔═══════════════════════════════════════════════════════════════════╗
-║                  macOS Security Audit Script                      ║
-║                        Version 1.0.0                              ║
-╚═══════════════════════════════════════════════════════════════════╝
-
-[*] Output saved to: macos_audit_20250225_103000.txt
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  SYSTEM INTEGRITY PROTECTION (SIP)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    [PASS] SIP is enabled
-    [PASS] Authenticated Root is enabled
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  FILEVAULT (FULL DISK ENCRYPTION)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    [PASS] FileVault is enabled
-    [PASS] Personal recovery key exists
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  USER ACCOUNT SECURITY
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    [INFO] Local user accounts (UID > 500):
-    [INFO]   - admin
-    [INFO]   - testuser
-    [PASS] Guest account is disabled
-    [PASS] Auto-login is disabled
-    [HIGH] Password NOT required after screen saver
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  AUDIT SUMMARY
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-  Finding Summary:
-  ───────────────────────────────────
-  Critical:  0
-  High:      1
-  Medium:    3
-  Low:       2
-  Pass:      24
-  Info:      15
-  ───────────────────────────────────
-  Total Findings: 6
-
-  Overall Risk: MEDIUM
-  Review and address medium findings as appropriate.
-
-  Audit completed at: Wed Feb 25 10:30:00 GMT 2026
-```
-
----
-
-## Integration with Reporting
-
-### Grep for Specific Severities
+Example queries:
 
 ```bash
-# Extract all critical and high findings
-grep -E "^\[CRITICAL\]|^\[HIGH\]" report.txt
-
-# Count findings by severity
-grep -c "\[CRITICAL\]" report.txt
-grep -c "\[HIGH\]" report.txt
+jq -r '.findings[] | select(.severity=="CRITICAL" or .severity=="HIGH") | "\(.id)\t\(.title)"' report.json
+jq '.summary' report.json
 ```
-
-### Convert to CSV (Basic)
-
-```bash
-# Linux/macOS
-grep -E "^\[(CRITICAL|HIGH|MEDIUM|LOW)\]" report.txt | \
-  sed 's/\[\(.*\)\] \(.*\)/\1,\2/' > findings.csv
-```
-
-### HTML Report (Windows PowerShell)
-
-The PowerShell script supports native HTML report generation:
 
 ```powershell
-.\Windows-Build-Review.ps1 -HTMLReport
+(Get-Content report.json | ConvertFrom-Json).findings | Where-Object severity -eq 'HIGH'
 ```
 
-### CI/CD Integration
+### CSV
+
+The columns are `ID, Severity, Section, Title, Detail, Evidence`. Evidence lines are joined with ` | `. Values beginning with `=`, `+`, `-` or `@` get a leading `'`, so spreadsheets don't run them as formulas.
+
+### HTML
+
+A single file with no external resources. It shows host details, severity count cards and an overall risk rating, plus a findings table you can filter by severity or search by text. Open it in any browser or attach it to a ticket.
+
+---
+
+## Severity ratings
+
+| Severity | Meaning | Example |
+|----------|---------|---------|
+| **CRITICAL** | Immediate compromise or trivial privilege escalation | Docker socket writable by users, unattend.xml with a password, vulnerable sudo |
+| **HIGH** | Significant risk; fix before go-live | WDigest enabled, SSH root login with password, no firewall, EOL OS |
+| **MEDIUM** | Weakens the security posture | SMB signing not required, weak password policy, LLMNR enabled |
+| **LOW** | Best-practice deviation | No login banner, PowerShell transcription off |
+| **CHECK** | Needs manual verification, either because data couldn't be collected or the result depends on context | Non-standard SUID binary, insufficient privileges |
+| **PASS** | Control is configured securely | FileVault on, RunAsPPL enabled |
+| **INFO** | Context for the report | OS version, listening ports, installed agents |
+
+Treat severities as a starting point. Adjust them for the system's role and exposure before you report.
+
+---
+
+## Exit codes and CI use
+
+| Code | Meaning |
+|------|---------|
+| `0` | No Critical or High findings |
+| `1` | At least one High finding, and no Criticals |
+| `2` | At least one Critical finding |
+| `64` | Invalid command-line option (Linux and macOS only; PowerShell returns `1` for bad parameters) |
 
 ```bash
-# Run audit and fail on critical/high findings
-sudo ./macos_security_audit.sh -q -o audit.txt
-if grep -q "\[CRITICAL\]\|\[HIGH\]" audit.txt; then
-    echo "Security audit failed"
-    exit 1
-fi
+# Fail a pipeline stage on any Critical finding; keep the reports as artifacts
+sudo ./linux-build-review.sh -q --all-formats -o ./reports/
+rc=$?
+[ "$rc" -ge 2 ] && { echo "Critical findings - see reports/"; exit 1; }
 ```
 
-### Scheduled Audits
+```powershell
+.\Windows-Build-Review.ps1 -Quiet -Json -OutputPath .\reports\
+if ($LASTEXITCODE -ge 1) { throw "High or Critical findings detected" }
+```
 
 ```bash
-# Add to crontab for weekly audits (Linux/macOS)
-0 9 * * 1 /path/to/macos_security_audit.sh -q -o /var/log/security_audit_$(date +\%Y\%m\%d).txt
+# Weekly scheduled audit (root crontab)
+0 9 * * 1 /opt/build-review/linux-build-review.sh -q --json -o /var/log/build-review/
 ```
 
 ---
 
-## Post-Assessment Cleanup
+## Assessment coverage
 
-Remember to clean up after your assessment:
+### Linux: 12 phases
 
-### Linux
+| Phase | Checks |
+|-------|--------|
+| 1. System information | OS and kernel, OS end-of-life date, virtualisation, running services, listening ports, externally exposed sensitive ports |
+| 2. Patch management | Pending and security updates (apt, dnf/yum, zypper), unattended upgrades, reboot required |
+| 3. Users and authentication | UID 0 accounts, empty passwords, privileged groups (sudo/wheel/docker/lxd/disk), effective sshd config, sudoers (NOPASSWD, `!authenticate`, wildcards, writable includes), `.rhosts`/`hosts.equiv`, home directory permissions |
+| 4. PAM and password policy | pwquality/cracklib, faillock/tally2 lockout, login.defs aging, UMASK, password hashing algorithm |
+| 5. Filesystem | SUID/SGID inventory, world-writable files and directories, unowned files, permissions on shadow/passwd/sudoers, `/tmp` and `/dev/shm` mount options, file capabilities |
+| 6. Network | Kernel network sysctls, ufw/firewalld/nftables/iptables (IPv4 and IPv6), legacy services (telnet, rsh, tftp, FTP), NFS exports (`no_root_squash`), SNMP communities |
+| 7. Logging and auditing | auditd status and rules, rsyslog/journald, remote forwarding, log permissions, time sync, AIDE/Tripwire |
+| 8. Kernel and boot | SELinux/AppArmor, ASLR, kptr/dmesg restrict, ptrace scope, unprivileged BPF/userns, CPU mitigations, risky kernel modules, GRUB password, Secure Boot, core dumps, kernel version |
+| 9. Credential exposure | Unencrypted SSH keys, `authorized_keys` permissions, AWS/GCP/Azure/kube/docker/git credentials, secrets in shell history and config files |
+| 10. Scheduled tasks | System and user crontabs, at jobs, systemd timers, writable cron scripts, cron.allow/deny |
+| 11. Privilege escalation | GTFOBins SUID binaries, sudo CVE ranges, PwnKit, writable systemd units and service binaries, writable library paths and `ld.so.preload`, container runtime sockets |
+| 12. Third-party services | Apache/Nginx (version disclosure, directory listing), MySQL/MariaDB (passwordless root), PostgreSQL (`trust` auth), Redis/Memcached/MongoDB/Elasticsearch exposure, Docker/Podman configuration |
+
+### Windows: 10 phases
+
+| Phase | Checks |
+|-------|--------|
+| 1. OS and patching | Build-based support status (Server, 10, 10 LTSC, 11), hotfix age, pending updates, WSUS over HTTP, Windows Update policy, EOL and high-risk software, remote access tools |
+| 2. Users and accounts | Built-in Administrator and Guest, accounts without a required password, non-expiring passwords, accounts unused for 90+ days, broad groups in local Administrators, secedit password and lockout policy, autologon passwords, inactivity lock |
+| 3. Remote access | RDP with NLA, encryption level and security layer (policy-aware); WinRM unencrypted traffic, Basic auth and listeners; OpenSSH server config |
+| 4. Security configuration | WDigest, RunAsPPL, Credential Guard and HVCI, cached logons, LM compatibility, NoLMHash, anonymous SAM/share access, SMBv1, SMB signing (server and client), share ACLs, LLMNR/NetBIOS/mDNS/WPAD, SCHANNEL legacy protocols, UAC, AutoRun, Print Spooler and Point and Print |
+| 5. Firewall | Profile state and default action, logging, inbound allow-any rules on sensitive ports, listening ports |
+| 6. Endpoint protection | Registered AV, EDR and agent detection (process names), Defender real-time protection, signature age, Tamper Protection, cloud protection, PUA, ASR rules, broad exclusions |
+| 7. Logging | Advanced audit policy by subcategory GUID, CIS event log sizes, Script Block, Module and Transcription logging, PowerShell v2, Sysmon, WEF and SIEM forwarding |
+| 8. Privilege escalation | Token privileges (SeImpersonate and others), AlwaysInstallElevated (HKLM and every user hive), unquoted service paths with writable folders, weak service binary, folder and SDDL permissions, writable scheduled task binaries, writable machine PATH entries, writable Run key targets, Credential Manager entries |
+| 9. Credential exposure | Unattend and sysprep files, HiveNightmare, backup SAM files, PowerShell history, credential files in profiles (SSH, FileZilla, RDCMan, gcloud, AWS), WinSCP sessions, KeePass databases, `web.config` connection strings, GPP `cpassword` in SYSVOL, Windows and legacy LAPS |
+| 10. Security features | BitLocker per volume, Secure Boot, AppLocker and WDAC, PowerShell language mode and execution policy, Windows Script Host, SmartScreen |
+
+### macOS: 17 sections
+
+| Section | Checks |
+|---------|--------|
+| System information | Version, hardware, support status |
+| System Integrity Protection | SIP, Authenticated Root |
+| Gatekeeper and malware protection | Gatekeeper, XProtect and XProtect Remediator versions |
+| FileVault | Encryption status, encryption in progress, personal and institutional recovery keys |
+| User accounts | Admin users, guest account, auto-login, root account, password policy, screen lock |
+| Login window | Name and password fields, password hints, login banner, console access |
+| Firewall | Application firewall, stealth mode, block-all, logging, allowed apps |
+| Network | Interfaces, listening services, sharing services (SSH, Screen, File, Remote Apple Events, Internet Sharing), Bluetooth |
+| Remote management and MDM | MDM enrolment, configuration profiles, Apple Remote Desktop |
+| Application security | Third-party kernel and system extensions, non-Apple launch daemons and agents, unsigned applications |
+| Privacy and TCC | Full Disk Access, Accessibility and Screen Recording grants, Location Services, Siri and analytics |
+| Security software | EDR and AV detection (CrowdStrike, SentinelOne, Defender, Jamf Protect and others) |
+| Firmware and hardware | Startup security (Apple Silicon), Secure Boot (T2), firmware password (Intel) |
+| Logging and auditing | Unified logging, `audit_control`, install log, network time sync |
+| Privilege escalation | SUID/SGID binaries in non-system locations, sudoers NOPASSWD, sudo CVE ranges, launch items writable by non-root users, world-writable directories |
+| Credential exposure | Unencrypted SSH keys, cloud credentials, secrets in shell history |
+| Software updates | Pending updates, automatic update and security response settings |
+
+---
+
+## After the assessment
+
+- Move the reports off the host. They contain sensitive configuration detail, and the scripts create them with owner-only permissions for that reason.
+- Remove the scripts and reports from the target:
 
 ```bash
-# Remove the script
-rm -f linux-build-review.sh
-
-# Clear history (if appropriate)
-history -c
+rm -f linux-build-review.sh macos_security_audit.sh linux-review-*.* macos_audit_*.*
 ```
-
-### Windows
 
 ```powershell
-# Remove scripts
-Remove-Item "Windows-Build-Review.ps1" -Force
-Remove-Item "Windows-Build-Review.bat" -Force
-
-# Clear PowerShell history (if appropriate)
-Remove-Item (Get-PSReadlineOption).HistorySavePath -Force
+Remove-Item .\Windows-Build-Review.ps1, .\Run-Windows-Build-Review.bat, .\Windows-Review-*.* -Force
 ```
 
-### macOS
-
-```bash
-# Remove the script
-rm -f macos_security_audit.sh
-
-# Clear history (if appropriate)
-history -c
-rm -f ~/.zsh_history ~/.bash_history
-```
+- Tell the system owner if the run may have set off EDR or SIEM alerts, for example from SUID enumeration or the credential file search.
 
 ---
 
 ## Contributing
 
-Contributions are welcome! Please feel free to submit a Pull Request. For major changes, please open an issue first to discuss what you would like to change.
+Pull requests are welcome. For larger changes, open an issue first.
 
-### Development Guidelines
-
-1. Maintain zero external dependencies
-2. Ensure scripts run on default OS installations
-3. Follow existing code style and output format
-4. Test on multiple OS versions before submitting
-5. Update this README if adding new checks or features
-
-### Adding New Checks
-
-When adding new checks, please:
-
-- Assign appropriate severity based on CVSS guidelines
-- Include both the vulnerable and secure state detection
-- Add error handling for missing commands/features
-- Update the Assessment Coverage table
+1. **No dependencies.** Use tools that ship with the OS.
+2. **Compatibility.** Linux scripts target bash 4+, the macOS script must run on bash 3.2 (no `${var,,}`, associative arrays or `mapfile`), and PowerShell must run on 5.1 (no `??`, ternaries or `-Parallel`).
+3. **Record findings properly.** Use the script's finding helper (`finding`, `result_*` or `Write-Finding`) so every result gets an ID and appears in the exports.
+4. **Report what couldn't be checked.** When data can't be collected, record a `CHECK` finding instead of failing silently or reporting a false `PASS`.
+5. **Run the linters** before you submit:
+   ```bash
+   shellcheck linux-build-review.sh macos_security_audit.sh
+   pwsh -c "Invoke-ScriptAnalyzer ./Windows-Build-Review.ps1"
+   ```
+6. **Keep the docs current.** Update the coverage tables in this README when you add checks.
 
 ---
 
 ## Disclaimer
 
-These scripts are provided for **authorised security testing and assessment purposes only**.
+These scripts are for **authorised security testing and assessment only**.
 
-- Always obtain **written authorisation** before running these scripts on any system
-- The authors are not responsible for any misuse or damage caused by these scripts
-- These scripts may trigger security alerts — coordinate with the system owner
-- Some checks may impact system performance — avoid running on production systems during peak hours
-- Results should be verified manually — automated tools may produce false positives/negatives
-
-**Use responsibly and ethically.**
+- Get **written authorisation** before running them on any system.
+- The authors are not responsible for misuse or damage.
+- The scripts read system configuration and change nothing, but they may trigger security alerts. Coordinate with the system owner.
+- The filesystem scans can be I/O-heavy on large hosts. Use `--quick` or run them outside peak hours.
+- Automated results can include false positives and negatives. Verify findings manually before reporting.
 
 ---
 
 ## License
 
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
-
-```
-MIT License
-
-Copyright (c) 2024
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
----
+MIT. See [LICENSE](LICENSE).
 
 ## Acknowledgements
 
-- [CIS Benchmarks](https://www.cisecurity.org/cis-benchmarks/) — Security configuration guidelines
-- [DISA STIGs](https://public.cyber.mil/stigs/) — Security Technical Implementation Guides
-- [NCSC Guidelines](https://www.ncsc.gov.uk/) — UK National Cyber Security Centre
-- [HackTricks](https://book.hacktricks.xyz/) — Privilege escalation references
-- [PayloadsAllTheThings](https://github.com/swisskyrepo/PayloadsAllTheThings) — Security testing resources
-- [Objective-See](https://objective-see.org/tools.html) — macOS security tools and research
-
----
-
-## Support
-
-If you encounter any issues or have questions:
-
-1. Check the [Issues](https://github.com/Mr-Whiskerss/Build_Review_Auto_Scripts/issues) page
-2. Open a new issue with:
-   - OS version and build number
-   - Script version
-   - Error message or unexpected behaviour
-   - Steps to reproduce
-
----
-
-**Made with ☕ for the security community**
+- [CIS Benchmarks](https://www.cisecurity.org/cis-benchmarks/)
+- [DISA STIGs](https://public.cyber.mil/stigs/)
+- [NCSC guidance](https://www.ncsc.gov.uk/)
+- [GTFOBins](https://gtfobins.github.io/) and [LOLBAS](https://lolbas-project.github.io/)
+- [HackTricks](https://book.hacktricks.wiki/)
+- [PayloadsAllTheThings](https://github.com/swisskyrepo/PayloadsAllTheThings)
+- [Objective-See](https://objective-see.org/tools.html)
