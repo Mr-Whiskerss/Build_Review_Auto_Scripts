@@ -1,16 +1,23 @@
 #!/bin/bash
 #===============================================================================
 # macOS Security Audit Script
-# Based on macOS Build Review Methodology
+# Based on the macOS Build Review Methodology, CIS Apple macOS Benchmarks and
+# the NIST macOS Security Compliance Project (mSCP).
+# For authorised penetration testing and security assessments only.
 #
 # Usage: sudo ./macos_security_audit.sh [options]
 #
 # Options:
-#   -o, --output FILE    Write the report to FILE
-#                        (default: ./macos_audit_<host>_<timestamp>.txt)
-#   -q, --quiet          Suppress banner and colours
+#   -o, --output FILE    Write the text report to FILE (or into FILE if it is a
+#                        directory). Default: ./macos_audit_<host>_<timestamp>.txt
+#   -q, --quiet          No terminal output; write the report files only
 #       --no-color       Disable colours only
+#       --json           Also write findings as JSON   (<report>.json)
+#       --csv            Also write findings as CSV    (<report>.csv)
+#       --html           Also write an HTML report     (<report>.html)
+#       --all-formats    Shorthand for --json --csv --html
 #       --skip-updates   Skip the (slow, network-dependent) softwareupdate -l check
+#   -V, --version        Print the version and exit
 #   -h, --help           Show this help message
 #
 # Exit codes:
@@ -29,7 +36,10 @@
 set -o pipefail
 umask 077
 
-VERSION="2.0.0"
+VERSION="3.0.0"
+SCRIPT_TITLE="macOS Security Audit"
+TOOL_ID="macos-security-audit"
+ID_PREFIX="MAC"
 
 #===============================================================================
 # Defaults & state
@@ -50,11 +60,21 @@ MEDIUM_COUNT=0
 LOW_COUNT=0
 INFO_COUNT=0
 PASS_COUNT=0
+CHECK_COUNT=0
 
 QUIET=false
 USE_COLOR=true
 SKIP_UPDATES=false
+WANT_JSON=false
+WANT_CSV=false
+WANT_HTML=false
 OUTPUT_FILE=""
+WORKDIR=""
+FINDINGS_DB=""
+EVIDENCE_DB=""
+CURRENT_SECTION="General"
+FINDING_SEQ=0
+LAST_ID=""
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 
 # Populated by init_context
@@ -64,6 +84,7 @@ IS_ARM=false
 CONSOLE_USER=""
 CONSOLE_UID=""
 LAUNCHD_DISABLED=""
+OS_PRETTY=""
 
 #===============================================================================
 # Helper functions
@@ -76,14 +97,18 @@ macOS Security Audit Script v${VERSION}
 Usage: sudo $0 [options]
 
 Options:
-  -o, --output FILE    Write the report to FILE
-                       (default: ./macos_audit_<host>_<timestamp>.txt)
-  -q, --quiet          Suppress banner and colours
+  -o, --output FILE    Write the text report to FILE (or into FILE if it is a directory)
+  -q, --quiet          No terminal output; write the report files only
       --no-color       Disable colours only
+      --json           Also write findings as JSON   (<report>.json)
+      --csv            Also write findings as CSV    (<report>.csv)
+      --html           Also write an HTML report     (<report>.html)
+      --all-formats    Shorthand for --json --csv --html
       --skip-updates   Skip the slow softwareupdate -l check
+  -V, --version        Print the version and exit
   -h, --help           Show this help message
 
-Exit codes: 0 = no Critical/High, 1 = High present, 2 = Critical present
+Exit codes: 0 = no Critical/High, 1 = High present, 2 = Critical present, 64 = usage error
 EOF
 }
 
@@ -119,6 +144,14 @@ parse_args() {
                 SKIP_UPDATES=true
                 shift
                 ;;
+            --json) WANT_JSON=true; shift ;;
+            --csv)  WANT_CSV=true; shift ;;
+            --html) WANT_HTML=true; shift ;;
+            --all-formats) WANT_JSON=true; WANT_CSV=true; WANT_HTML=true; shift ;;
+            -V|--version)
+                echo "macOS Security Audit v${VERSION}"
+                exit 0
+                ;;
             -h|--help)
                 show_help
                 exit 0
@@ -135,7 +168,6 @@ disable_colors() {
 }
 
 banner() {
-    [ "$QUIET" = true ] && return
     printf '%s\n' "${CYAN}"
     echo "╔═══════════════════════════════════════════════════════════════════╗"
     echo "║                  macOS Security Audit Script                      ║"
@@ -145,6 +177,7 @@ banner() {
 }
 
 section_header() {
+    CURRENT_SECTION="$1"
     local rule="━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
     printf '%s\n' "${BLUE}${BOLD}${rule}${NC}"
@@ -153,22 +186,38 @@ section_header() {
 }
 
 subsection_header() {
+    CURRENT_SECTION="${CURRENT_SECTION%% / *} / $1"
     echo ""
     printf '%s\n' "${PURPLE}  ─── $1 ───${NC}"
 }
 
+# Strip tabs, newlines and control characters so a value fits in one TSV field.
+sanitize() {
+    printf '%s' "$1" | tr '\t\r\n' '   ' | tr -d '\000-\010\013-\037'
+}
+
+record() {
+    FINDING_SEQ=$((FINDING_SEQ + 1))
+    LAST_ID=$(printf '%s-%03d' "$ID_PREFIX" "$FINDING_SEQ")
+    [ -n "$FINDINGS_DB" ] && printf '%s\t%s\t%s\t%s\t\n' "$LAST_ID" "$1" "$(sanitize "$CURRENT_SECTION")" "$(sanitize "$2")" >> "$FINDINGS_DB"
+}
+
 # Result functions. Arithmetic assignment is used instead of ((x++)) because
 # ((x++)) returns status 1 when x is 0, which breaks under `set -e`.
-result_critical() { printf '    %s %s\n' "${RED}${BOLD}[CRITICAL]${NC}" "$1"; CRITICAL_COUNT=$((CRITICAL_COUNT + 1)); }
-result_high()     { printf '    %s %s\n' "${RED}[HIGH]${NC}" "$1";             HIGH_COUNT=$((HIGH_COUNT + 1)); }
-result_medium()   { printf '    %s %s\n' "${YELLOW}[MEDIUM]${NC}" "$1";        MEDIUM_COUNT=$((MEDIUM_COUNT + 1)); }
-result_low()      { printf '    %s %s\n' "${YELLOW}[LOW]${NC}" "$1";           LOW_COUNT=$((LOW_COUNT + 1)); }
-result_pass()     { printf '    %s %s\n' "${GREEN}[PASS]${NC}" "$1";           PASS_COUNT=$((PASS_COUNT + 1)); }
-result_info()     { printf '    %s %s\n' "${CYAN}[INFO]${NC}" "$1";            INFO_COUNT=$((INFO_COUNT + 1)); }
-result_error()    { printf '    %s %s\n' "${RED}[ERROR]${NC}" "$1"; }
+result_critical() { printf '    %s %s\n' "${RED}${BOLD}[CRITICAL]${NC}" "$1"; CRITICAL_COUNT=$((CRITICAL_COUNT + 1)); record CRITICAL "$1"; }
+result_high()     { printf '    %s %s\n' "${RED}[HIGH]${NC}" "$1";             HIGH_COUNT=$((HIGH_COUNT + 1));         record HIGH "$1"; }
+result_medium()   { printf '    %s %s\n' "${YELLOW}[MEDIUM]${NC}" "$1";        MEDIUM_COUNT=$((MEDIUM_COUNT + 1));     record MEDIUM "$1"; }
+result_low()      { printf '    %s %s\n' "${YELLOW}[LOW]${NC}" "$1";           LOW_COUNT=$((LOW_COUNT + 1));           record LOW "$1"; }
+result_pass()     { printf '    %s %s\n' "${GREEN}[PASS]${NC}" "$1";           PASS_COUNT=$((PASS_COUNT + 1));         record PASS "$1"; }
+result_info()     { printf '    %s %s\n' "${CYAN}[INFO]${NC}" "$1";            INFO_COUNT=$((INFO_COUNT + 1));         record INFO "$1"; }
+# Could not be determined automatically; needs manual verification.
+result_check()    { printf '    %s %s\n' "${PURPLE}[CHECK]${NC}" "$1";         CHECK_COUNT=$((CHECK_COUNT + 1));       record CHECK "$1"; }
 
 # Detail lines belong to the finding above them and are not counted.
-detail() { printf '           %s\n' "$1"; }
+detail() {
+    printf '           %s\n' "$1"
+    [ -n "$LAST_ID" ] && [ -n "$EVIDENCE_DB" ] && printf '%s\t%s\n' "$LAST_ID" "$(sanitize "$1")" >> "$EVIDENCE_DB"
+}
 
 # Print each non-empty line of $1 as a detail line, optionally capped at $2.
 # Uses a here-string, not a pipe, so it runs in the current shell.
@@ -194,6 +243,28 @@ count_lines() {
 }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# ver_lt A B: true when version A is lower than B. Handles sudo-style
+# patch levels such as 1.9.5p2.
+ver_lt() {
+    awk -v a="$1" -v b="$2" '
+        function norm(v) { gsub(/p/, ".", v); return v }
+        BEGIN {
+            na = split(norm(a), x, /[^0-9]+/); nb = split(norm(b), y, /[^0-9]+/)
+            n = (na > nb) ? na : nb
+            for (i = 1; i <= n; i++) {
+                if ((x[i] + 0) < (y[i] + 0)) exit 0
+                if ((x[i] + 0) > (y[i] + 0)) exit 1
+            }
+            exit 1
+        }'
+}
+
+# ver_in_range V LOW HIGH: LOW <= V < HIGH
+ver_in_range() { ! ver_lt "$1" "$2" && ver_lt "$1" "$3"; }
+
+mode_of() { stat -f '%Lp' "$1" 2>/dev/null; }
+is_root() { [ "$EUID" -eq 0 ]; }
 
 # Read a system preference. An MDM-managed value takes precedence.
 #   read_pref <domain or /path/to/plist> <key>
@@ -256,6 +327,7 @@ init_context() {
     OS_VERSION=$(sw_vers -productVersion 2>/dev/null)
     OS_MAJOR=${OS_VERSION%%.*}
     case "$OS_MAJOR" in ''|*[!0-9]*) OS_MAJOR=0 ;; esac
+    OS_PRETTY="$(sw_vers -productName 2>/dev/null) ${OS_VERSION} ($(sw_vers -buildVersion 2>/dev/null))"
 
     # hw.optional.arm64 is 1 on Apple Silicon even when running under Rosetta.
     [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ] && IS_ARM=true
@@ -298,6 +370,18 @@ get_system_info() {
     else
         result_info "No console user found; per-user checks will be skipped"
     fi
+
+    subsection_header "Support Status"
+    # Apple normally ships security fixes for the three newest major releases.
+    if [ "$OS_MAJOR" -eq 0 ]; then
+        result_check "Could not determine the macOS version"
+    elif [ "$OS_MAJOR" -le 13 ]; then
+        result_high "macOS ${OS_VERSION} no longer receives security updates from Apple"
+    elif [ "$OS_MAJOR" -eq 14 ]; then
+        result_check "macOS ${OS_VERSION} (Sonoma) may have left Apple's three-release security support window - verify"
+    else
+        result_pass "macOS ${OS_VERSION} is a currently supported major release"
+    fi
 }
 
 #===============================================================================
@@ -319,7 +403,7 @@ check_sip() {
     elif printf '%s' "$first" | grep -q "status: disabled"; then
         result_critical "SIP is DISABLED - system is exposed to rootkits and persistent malware"
     else
-        result_error "Could not determine SIP status"
+        result_check "Could not determine SIP status"
     fi
 
     if [ "$OS_MAJOR" -ge 11 ]; then
@@ -348,7 +432,7 @@ check_gatekeeper() {
     elif printf '%s' "$gk_status" | grep -q "assessments disabled"; then
         result_critical "Gatekeeper is DISABLED - unsigned/unnotarised apps can run freely"
     else
-        result_error "Could not determine Gatekeeper status"
+        result_check "Could not determine Gatekeeper status"
     fi
 
     subsection_header "XProtect"
@@ -425,7 +509,7 @@ check_filevault() {
             if [ "$EUID" -eq 0 ]; then
                 result_medium "No FileVault recovery key (personal or institutional) is configured"
             else
-                result_error "Could not query FileVault recovery keys (requires root)"
+                result_check "Could not query FileVault recovery keys (requires root)"
             fi
         fi
 
@@ -439,7 +523,7 @@ check_filevault() {
     elif printf '%s' "$fv_status" | grep -q "FileVault is Off"; then
         result_critical "FileVault is DISABLED - disk is not encrypted"
     else
-        result_error "Could not determine FileVault status"
+        result_check "Could not determine FileVault status"
     fi
 }
 
@@ -546,7 +630,7 @@ check_user_accounts() {
         elif [ "$ask" = "0" ]; then
             result_high "Password is NOT required after sleep/screen saver"
         else
-            result_error "Could not determine screen lock setting"
+            result_check "Could not determine screen lock setting"
         fi
     fi
     if [ -n "$delay" ]; then
@@ -572,6 +656,43 @@ check_user_accounts() {
 }
 
 #===============================================================================
+# Login window
+#===============================================================================
+
+check_login_window() {
+    section_header "LOGIN WINDOW"
+
+    local lw=/Library/Preferences/com.apple.loginwindow v
+    v=$(read_pref "$lw" SHOWFULLNAME)
+    if [ "$v" = "1" ]; then
+        result_pass "Login window asks for name and password"
+    else
+        result_low "Login window shows a list of user accounts"
+        detail "Set 'Display login window as: Name and password' to avoid disclosing usernames"
+    fi
+
+    v=$(read_pref "$lw" RetriesUntilHint)
+    if [ -z "$v" ]; then
+        result_info "Password hint behaviour not configured (OS default)"
+    elif [ "$v" = "0" ]; then
+        result_pass "Password hints are disabled"
+    else
+        result_low "Password hints are shown after ${v} failed attempt(s)"
+    fi
+
+    v=$(read_pref "$lw" LoginwindowText)
+    if [ -n "$v" ] || [ -e /Library/Security/PolicyBanner.txt ] || \
+       [ -e /Library/Security/PolicyBanner.rtf ] || [ -e /Library/Security/PolicyBanner.rtfd ]; then
+        result_pass "Login warning banner is configured"
+    else
+        result_low "No login warning banner is configured"
+    fi
+
+    v=$(read_pref "$lw" DisableConsoleAccess)
+    [ "$v" = "1" ] && result_pass "Console (>console) login is disabled"
+}
+
+#===============================================================================
 # Firewall
 #===============================================================================
 
@@ -580,7 +701,7 @@ check_firewall() {
 
     local fw="/usr/libexec/ApplicationFirewall/socketfilterfw"
     if [ ! -x "$fw" ]; then
-        result_error "Firewall tool not found"
+        result_check "Firewall tool not found"
         return
     fi
 
@@ -814,7 +935,7 @@ check_applications() {
     local dir items found=false
     for dir in /Library/LaunchDaemons /Library/LaunchAgents; do
         [ -d "$dir" ] || continue
-        items=$(ls "$dir" 2>/dev/null | grep -v '^com\.apple\.')
+        items=$(find "$dir" -mindepth 1 -maxdepth 1 ! -name 'com.apple.*' -exec basename {} \; 2>/dev/null | sort)
         if [ -n "$items" ]; then
             found=true
             result_info "Third-party items in ${dir}: $(count_lines "$items")"
@@ -869,7 +990,7 @@ check_privacy() {
             list_details "$clients"
         done
     else
-        result_error "Cannot read system TCC database (grant the terminal Full Disk Access)"
+        result_check "Cannot read system TCC database (grant the terminal Full Disk Access)"
     fi
 
     subsection_header "Location Services"
@@ -967,7 +1088,7 @@ check_firmware_security() {
         elif printf '%s' "$mode" | grep -qi "permissive"; then
             result_high "Startup security: Permissive Security"
         else
-            result_error "Could not determine startup security policy"
+            result_check "Could not determine startup security policy"
         fi
         result_info "Firmware passwords are not used on Apple Silicon (Recovery requires an admin)"
     else
@@ -980,7 +1101,7 @@ check_firmware_security() {
                 %02) result_pass "Secure Boot: Full Security" ;;
                 %01) result_medium "Secure Boot: Medium Security" ;;
                 %00) result_high "Secure Boot: No Security" ;;
-                *)   result_error "Could not determine Secure Boot policy" ;;
+                *)   result_check "Could not determine Secure Boot policy" ;;
             esac
         else
             result_info "No T2 chip (older Intel Mac)"
@@ -995,7 +1116,7 @@ check_firmware_security() {
                 result_medium "Firmware password is not set"
             fi
         else
-            result_error "Could not check firmware password (requires root)"
+            result_check "Could not check firmware password (requires root)"
         fi
     fi
 
@@ -1028,6 +1149,15 @@ check_logging() {
     else
         result_medium "Audit configuration file not found"
     fi
+
+    subsection_header "Time Synchronisation"
+    local nt
+    nt=$(systemsetup -getusingnetworktime 2>/dev/null)
+    case "$nt" in
+        *": On"*)  result_pass "Network time synchronisation is enabled" ;;
+        *": Off"*) result_low "Network time synchronisation is disabled (log timestamps may drift)" ;;
+        *)         result_check "Could not read the network time setting (requires root)" ;;
+    esac
 
     subsection_header "Install Log"
     if [ -f /var/log/install.log ]; then
@@ -1065,12 +1195,27 @@ check_privesc() {
     elif [ -r /etc/sudoers ]; then
         result_pass "No NOPASSWD entries in sudoers"
     else
-        result_error "Cannot read /etc/sudoers"
+        result_check "Cannot read /etc/sudoers"
     fi
 
     local timeout
     timeout=$(grep -rhE '^[^#]*timestamp_timeout' /etc/sudoers /etc/sudoers.d 2>/dev/null)
     [ -n "$timeout" ] && result_info "Sudo timeout: ${timeout}"
+
+    local sv hit=""
+    sv=$(sudo -V 2>/dev/null | awk 'NR == 1 { print $NF }')
+    if [ -n "$sv" ]; then
+        ver_in_range "$sv" 1.8.2 1.9.5p2 && hit="${hit}CVE-2021-3156; "
+        ver_in_range "$sv" 1.8.0 1.9.12p2 && hit="${hit}CVE-2023-22809; "
+        ver_in_range "$sv" 1.9.14 1.9.17p1 && hit="${hit}CVE-2025-32463; "
+        ver_in_range "$sv" 1.8.8 1.9.17p1 && hit="${hit}CVE-2025-32462; "
+        if [ -n "$hit" ]; then
+            result_check "sudo ${sv} is in a vulnerable upstream version range"
+            detail "${hit}Apple may have patched its build; confirm against Apple security release notes"
+        else
+            result_pass "sudo ${sv} is not in a known vulnerable upstream range"
+        fi
+    fi
 
     subsection_header "Launch Item Permissions"
 
@@ -1093,6 +1238,118 @@ check_privesc() {
         list_details "$ww" 10
     else
         result_pass "No world-writable directories in common locations"
+    fi
+}
+
+#===============================================================================
+# Credential exposure
+#===============================================================================
+
+# True when a private key file is not protected by a passphrase. Reads the
+# cipher name from the key itself, so it also works on keys with loose
+# permissions that ssh-keygen refuses to load.
+key_unencrypted() {
+    local f="$1" cipher
+    if grep -q 'OPENSSH PRIVATE KEY' "$f" 2>/dev/null; then
+        cipher=$(sed -n '2p' "$f" | cut -c1-68 | openssl base64 -d 2>/dev/null | head -c 40 | tr -c '[:alnum:]-' ' ')
+        if [ -n "$cipher" ]; then
+            printf '%s' "$cipher" | grep -q ' none ' && return 0
+            return 1
+        fi
+        ssh-keygen -y -P '' -f "$f" >/dev/null 2>&1
+    elif grep -q 'PuTTY-User-Key-File' "$f" 2>/dev/null; then
+        grep -q '^Encryption: none' "$f"
+    else
+        ! grep -q 'ENCRYPTED' "$f" 2>/dev/null
+    fi
+}
+
+check_credentials() {
+    section_header "CREDENTIAL EXPOSURE"
+    [ "$EUID" -ne 0 ] && result_info "Not root: only files readable by the current user are checked"
+
+    local homes
+    homes=$( { dscl . -list /Users NFSHomeDirectory 2>/dev/null | awk '$2 ~ /^\/Users\// { print $2 }'; echo /var/root; } | \
+             while IFS= read -r d; do [ -d "$d" ] && printf '%s\n' "$d"; done)
+    [ -z "$homes" ] && { result_info "No home directories found"; return; }
+
+    subsection_header "SSH Private Keys"
+    local keys="" d
+    while IFS= read -r d; do
+        keys="${keys}$(find "$d/.ssh" "$d/Desktop" "$d/Documents" "$d/Downloads" -maxdepth 2 -type f -size -20k \
+            \( -name 'id_*' ! -name '*.pub' -o -name '*.pem' -o -name '*.key' -o -name '*.ppk' \) \
+            -exec grep -l -E 'PRIVATE KEY|PuTTY-User-Key-File' {} + 2>/dev/null)"$'\n'
+    done <<< "$homes"
+    keys=$(printf '%s\n' "$keys" | grep -v '^$' | sort -u)
+    if [ -n "$keys" ]; then
+        result_info "Private keys found: $(count_lines "$keys")"
+        list_details "$keys" 20
+        local k weak="" plain=""
+        while IFS= read -r k; do
+            [ -z "$k" ] && continue
+            [ $(( 8#$(mode_of "$k") & 8#0077 )) -ne 0 ] && weak="${weak}${k} ($(mode_of "$k"))"$'\n'
+            key_unencrypted "$k" && plain="${plain}${k}"$'\n'
+        done <<< "$keys"
+        if [ -n "$weak" ]; then
+            result_high "Private keys readable by group/other: $(count_lines "$weak")"
+            list_details "$weak"
+        fi
+        if [ -n "$plain" ]; then
+            result_medium "Private keys without a passphrase: $(count_lines "$plain")"
+            list_details "$plain" 20
+        fi
+    else
+        result_pass "No private keys found in user SSH/Desktop/Documents/Downloads folders"
+    fi
+
+    subsection_header "Cloud and Tool Credentials"
+    local creds=""
+    while IFS= read -r d; do
+        creds="${creds}$(find "$d/.aws" "$d/.config" "$d/.azure" "$d/.kube" "$d/.docker" "$d/.terraform.d" -maxdepth 3 -type f \
+            \( -path '*/.aws/credentials' -o -name 'application_default_credentials.json' -o -name 'credentials.db' \
+               -o -name 'accessTokens.json' -o -name 'msal_token_cache*' -o -path '*/.kube/config' \
+               -o -path '*/.docker/config.json' -o -name 'credentials.tfrc.json' -o -path '*/gh/hosts.yml' \) 2>/dev/null)"$'\n'
+        for f in .git-credentials .netrc .pgpass .my.cnf .vault-token; do
+            [ -f "$d/$f" ] && creds="${creds}$d/$f"$'\n'
+        done
+    done <<< "$homes"
+    creds=$(printf '%s\n' "$creds" | grep -v '^$' | while IFS= read -r c; do
+        if [ "${c%/.docker/config.json}" != "$c" ] && ! grep -q '"auth"' "$c" 2>/dev/null; then
+            continue
+        fi
+        printf '%s\n' "$c"
+    done)
+    if [ -n "$creds" ]; then
+        result_high "Stored cloud/service credentials found: $(count_lines "$creds")"
+        detail "Confirm they are needed on this endpoint, least-privilege and rotated"
+        list_details "$creds"
+    else
+        result_pass "No stored cloud or tool credentials found"
+    fi
+
+    subsection_header "Shell History"
+    local hist="" hits=""
+    while IFS= read -r d; do
+        for f in .zsh_history .bash_history .history .sh_history .mysql_history .psql_history; do
+            [ -f "$d/$f" ] && hist="${hist}$d/$f"$'\n'
+        done
+        [ -d "$d/.zsh_sessions" ] && hist="${hist}$(find "$d/.zsh_sessions" -type f -name '*.history*' 2>/dev/null)"$'\n'
+    done <<< "$homes"
+    hist=$(printf '%s\n' "$hist" | grep -v '^$')
+    if [ -n "$hist" ]; then
+        local h
+        while IFS= read -r h; do
+            hits="${hits}$(grep -aHiE -- '(pass(word|wd)?|secret|token|api[_-]?key)[[:space:]]*[=:]|--password|sshpass|security add-generic-password.*-w|curl .*-u [^ ]+:|AKIA[0-9A-Z]{16}' "$h" 2>/dev/null | cut -c1-200 | head -10)"$'\n'
+        done <<< "$hist"
+        hits=$(printf '%s\n' "$hits" | grep -v '^$')
+        if [ -n "$hits" ]; then
+            result_high "Possible credentials in shell history"
+            list_details "$hits" 20
+        else
+            result_pass "No obvious credentials in shell history ($(count_lines "$hist") file(s) checked)"
+        fi
+    else
+        result_info "No shell history files found"
     fi
 }
 
@@ -1137,13 +1394,21 @@ check_updates() {
     elif printf '%s' "$updates" | grep -q "No new software available"; then
         result_pass "System is up to date"
     else
-        result_error "Could not check for updates (network or Software Update service issue)"
+        result_check "Could not check for updates (network or Software Update service issue)"
     fi
 }
 
 #===============================================================================
 # Summary
 #===============================================================================
+
+overall_risk() {
+    if [ "$CRITICAL_COUNT" -gt 0 ]; then echo CRITICAL
+    elif [ "$HIGH_COUNT" -gt 0 ]; then echo HIGH
+    elif [ "$MEDIUM_COUNT" -gt 0 ]; then echo MEDIUM
+    elif [ "$LOW_COUNT" -gt 0 ]; then echo LOW
+    else echo MINIMAL; fi
+}
 
 print_summary() {
     section_header "AUDIT SUMMARY"
@@ -1154,6 +1419,7 @@ print_summary() {
     printf '  %-20s %s\n' "${RED}High:${NC}"     "$HIGH_COUNT"
     printf '  %-20s %s\n' "${YELLOW}Medium:${NC}" "$MEDIUM_COUNT"
     printf '  %-20s %s\n' "${YELLOW}Low:${NC}"   "$LOW_COUNT"
+    printf '  %-20s %s\n' "${PURPLE}Check:${NC}"  "$CHECK_COUNT"
     printf '  %-20s %s\n' "${GREEN}Pass:${NC}"   "$PASS_COUNT"
     printf '  %-20s %s\n' "${CYAN}Info:${NC}"    "$INFO_COUNT"
     echo "  ───────────────────────────────────"
@@ -1171,9 +1437,166 @@ print_summary() {
     else
         printf '%s\n' "  ${GREEN}${BOLD}Overall Risk: MINIMAL${NC}" "  ${GREEN}No significant issues identified.${NC}"
     fi
+
+    local top
+    top=$(awk -F'\t' '$2 == "CRITICAL" || $2 == "HIGH" { printf "  [%s] %s %s\n", $2, $1, $4 }' "$FINDINGS_DB" 2>/dev/null)
+    if [ -n "$top" ]; then
+        echo ""
+        printf '%s\n' "  ${BOLD}Critical and High findings:${NC}"
+        printf '%s\n' "$top"
+    fi
     echo ""
     printf '%s\n' "  ${CYAN}Audit completed at: $(date)${NC}"
     echo ""
+}
+
+#===============================================================================
+# Exports
+#===============================================================================
+
+json_escape_file() { sed 's/\\/\\\\/g; s/"/\\"/g' "$1"; }
+html_escape() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
+json_str() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+write_json() {
+    local out="$1" host os kernel elevated
+    host=$(json_str "$(hostname -f 2>/dev/null || hostname)")
+    os=$(json_str "$OS_PRETTY")
+    kernel=$(json_str "$(uname -r)")
+    elevated=$(is_root && echo true || echo false)
+    json_escape_file "$EVIDENCE_DB" > "$WORKDIR/ev.esc"
+    json_escape_file "$FINDINGS_DB" | awk -F'\t' \
+        -v tool="$TOOL_ID" -v ver="$VERSION" -v host="$host" -v os="$os" -v kernel="$kernel" \
+        -v gen="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v elevated="$elevated" -v evfile="$WORKDIR/ev.esc" '
+        BEGIN {
+            while ((getline line < evfile) > 0) {
+                i = index(line, "\t"); id = substr(line, 1, i - 1)
+                if (evn[id]++ < 200) ev[id] = ev[id] (ev[id] == "" ? "" : ", ") "\"" substr(line, i + 1) "\""
+            }
+        }
+        { n++; fid[n] = $1; sev[n] = $2; sec[n] = $3; tit[n] = $4; det[n] = $5; cnt[$2]++ }
+        END {
+            risk = cnt["CRITICAL"] ? "CRITICAL" : cnt["HIGH"] ? "HIGH" : cnt["MEDIUM"] ? "MEDIUM" : cnt["LOW"] ? "LOW" : "MINIMAL"
+            printf "{\n  \"tool\": \"%s\",\n  \"version\": \"%s\",\n  \"host\": \"%s\",\n  \"os\": \"%s\",\n  \"kernel\": \"%s\",\n", tool, ver, host, os, kernel
+            printf "  \"generated\": \"%s\",\n  \"elevated\": %s,\n", gen, elevated
+            printf "  \"summary\": {\"critical\": %d, \"high\": %d, \"medium\": %d, \"low\": %d, \"check\": %d, \"pass\": %d, \"info\": %d, \"overall_risk\": \"%s\"},\n", \
+                cnt["CRITICAL"], cnt["HIGH"], cnt["MEDIUM"], cnt["LOW"], cnt["CHECK"], cnt["PASS"], cnt["INFO"], risk
+            printf "  \"findings\": ["
+            for (i = 1; i <= n; i++) {
+                printf "%s\n    {\"id\": \"%s\", \"severity\": \"%s\", \"section\": \"%s\", \"title\": \"%s\", \"detail\": \"%s\", \"evidence\": [%s]}", \
+                    (i > 1 ? "," : ""), fid[i], sev[i], sec[i], tit[i], det[i], ev[fid[i]]
+            }
+            printf "\n  ]\n}\n"
+        }' > "$out"
+}
+
+write_csv() {
+    local out="$1"
+    sed 's/"/""/g' "$EVIDENCE_DB" > "$WORKDIR/ev.csv"
+    sed 's/"/""/g' "$FINDINGS_DB" | awk -F'\t' -v evfile="$WORKDIR/ev.csv" '
+        function cell(s) { if (s ~ /^[=+@-]/) s = "'"'"'" s; return "\"" s "\"" }
+        BEGIN {
+            while ((getline line < evfile) > 0) {
+                i = index(line, "\t"); id = substr(line, 1, i - 1)
+                if (evn[id]++ < 50) ev[id] = ev[id] (ev[id] == "" ? "" : " | ") substr(line, i + 1)
+            }
+            print "ID,Severity,Section,Title,Detail,Evidence"
+        }
+        { print cell($1) "," cell($2) "," cell($3) "," cell($4) "," cell($5) "," cell(ev[$1]) }' > "$out"
+}
+
+write_html() {
+    local out="$1" report="$2" host
+    host=$(hostname -f 2>/dev/null || hostname)
+    {
+        cat <<EOF
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${SCRIPT_TITLE} - $(printf '%s' "$host" | html_escape)</title>
+<style>
+:root { --bg:#0f172a; --panel:#111c33; --line:#22314f; --text:#e2e8f0; --muted:#94a3b8;
+        --critical:#ef4444; --high:#f97316; --medium:#eab308; --low:#22d3ee; --check:#c084fc; --pass:#22c55e; --info:#60a5fa; }
+* { box-sizing:border-box; }
+body { margin:0; font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+header { padding:28px 32px 8px; } h1 { margin:0 0 4px; font-size:22px; } .meta { color:var(--muted); }
+main { padding:0 32px 40px; }
+.cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:12px; margin:20px 0; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; text-align:center; cursor:pointer; user-select:none; }
+.card.off { opacity:.35; } .card .n { font-size:28px; font-weight:700; } .card .l { color:var(--muted); text-transform:uppercase; font-size:11px; letter-spacing:.06em; }
+.risk { display:inline-block; padding:4px 12px; border-radius:999px; font-weight:700; border:1px solid currentColor; }
+input[type=search] { width:100%; max-width:420px; padding:9px 12px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); }
+table { width:100%; border-collapse:collapse; margin-top:14px; background:var(--panel); border-radius:10px; overflow:hidden; }
+th, td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; }
+td.id { white-space:nowrap; color:var(--muted); font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; }
+.sev { font-weight:700; font-size:12px; } .detail { color:var(--muted); }
+details summary { cursor:pointer; color:var(--muted); } pre { white-space:pre-wrap; word-break:break-word; font:12px/1.45 ui-monospace,Menlo,Consolas,monospace; margin:6px 0 0; }
+.report pre { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+.CRITICAL { color:var(--critical); } .HIGH { color:var(--high); } .MEDIUM { color:var(--medium); } .LOW { color:var(--low); }
+.CHECK { color:var(--check); } .PASS { color:var(--pass); } .INFO { color:var(--info); } .MINIMAL { color:var(--pass); }
+@media (max-width:700px) { header, main { padding-left:14px; padding-right:14px; } td.sec, th.sec { display:none; } }
+</style>
+</head>
+<body>
+<header>
+<h1>${SCRIPT_TITLE} Report</h1>
+<div class="meta">$(printf '%s' "$host" | html_escape) &middot; $(printf '%s' "$OS_PRETTY" | html_escape) &middot; $(date) &middot; v${VERSION}$(is_root || echo ' &middot; not run as root')</div>
+</header>
+<main>
+<p>Overall risk: <span class="risk $(overall_risk)">$(overall_risk)</span></p>
+<div class="cards">
+EOF
+        local s
+        for s in CRITICAL HIGH MEDIUM LOW CHECK PASS INFO; do
+            printf '<div class="card %s" data-sev="%s"><div class="n">%s</div><div class="l">%s</div></div>\n' \
+                "$s" "$s" "$(awk -F'\t' -v s="$s" '$2 == s' "$FINDINGS_DB" | grep -c .)" "$s"
+        done
+        echo '</div>'
+        echo '<input type="search" id="q" placeholder="Filter findings..." aria-label="Filter findings">'
+        echo '<table><thead><tr><th>ID</th><th>Severity</th><th class="sec">Section</th><th>Finding</th></tr></thead><tbody>'
+        html_escape < "$EVIDENCE_DB" > "$WORKDIR/ev.html"
+        html_escape < "$FINDINGS_DB" | awk -F'\t' -v evfile="$WORKDIR/ev.html" '
+            BEGIN {
+                while ((getline line < evfile) > 0) {
+                    i = index(line, "\t"); id = substr(line, 1, i - 1)
+                    if (evn[id]++ < 200) ev[id] = ev[id] substr(line, i + 1) "\n"
+                }
+            }
+            {
+                printf "<tr data-sev=\"%s\"><td class=\"id\">%s</td><td class=\"sev %s\">%s</td><td class=\"sec\">%s</td><td>%s", $2, $1, $2, $2, $3, $4
+                if ($5 != "") printf "<div class=\"detail\">%s</div>", $5
+                if (ev[$1] != "") printf "<details><summary>Evidence</summary><pre>%s</pre></details>", ev[$1]
+                print "</td></tr>"
+            }'
+        echo '</tbody></table>'
+        echo '<details class="report"><summary><h2 style="display:inline;font-size:16px">Full text report</h2></summary><pre>'
+        html_escape < "$report"
+        cat <<'EOF'
+</pre></details>
+</main>
+<script>
+const hidden = new Set(["INFO"]);
+const q = document.getElementById("q");
+function apply() {
+  const term = q.value.toLowerCase();
+  document.querySelectorAll("tbody tr").forEach(r => {
+    r.style.display = (!hidden.has(r.dataset.sev) && r.textContent.toLowerCase().includes(term)) ? "" : "none";
+  });
+  document.querySelectorAll(".card").forEach(c => c.classList.toggle("off", hidden.has(c.dataset.sev)));
+}
+document.querySelectorAll(".card").forEach(c => c.addEventListener("click", () => {
+  hidden.has(c.dataset.sev) ? hidden.delete(c.dataset.sev) : hidden.add(c.dataset.sev); apply();
+}));
+q.addEventListener("input", apply);
+apply();
+</script>
+</body>
+</html>
+EOF
+    } > "$out"
 }
 
 #===============================================================================
@@ -1183,13 +1606,13 @@ print_summary() {
 run_audit() {
     banner
     check_root
-    init_context
 
     get_system_info
     check_sip
     check_gatekeeper
     check_filevault
     check_user_accounts
+    check_login_window
     check_firewall
     check_network
     check_remote_management
@@ -1199,6 +1622,7 @@ run_audit() {
     check_firmware_security
     check_logging
     check_privesc
+    check_credentials
     check_updates
     print_summary
 
@@ -1211,32 +1635,64 @@ main() {
     parse_args "$@"
 
     if [ "$(uname -s)" != "Darwin" ]; then
-        echo "Error: this script only runs on macOS." >&2
+        echo "Error: this script only runs on macOS (use linux-build-review.sh on Linux)." >&2
         exit 1
     fi
 
     [ -t 1 ] || USE_COLOR=false
     [ "$USE_COLOR" = false ] && disable_colors
 
-    [ -z "$OUTPUT_FILE" ] && OUTPUT_FILE="macos_audit_$(hostname -s 2>/dev/null)_${TIMESTAMP}.txt"
+    local default_name
+    default_name="macos_audit_$(hostname -s 2>/dev/null)_${TIMESTAMP}.txt"
+    if [ -z "$OUTPUT_FILE" ]; then
+        OUTPUT_FILE="$default_name"
+    elif [ -d "$OUTPUT_FILE" ]; then
+        OUTPUT_FILE="${OUTPUT_FILE%/}/${default_name}"
+    fi
 
-    local tmp rc
-    tmp=$(mktemp "${TMPDIR:-/tmp}/macos_audit.XXXXXX") || { echo "Error: cannot create temp file" >&2; exit 1; }
-    trap 'rm -f "$tmp"' EXIT
+    WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/macos_audit.XXXXXX") || { echo "Error: cannot create temp directory" >&2; exit 1; }
+    trap 'rm -rf "$WORKDIR"' EXIT
+    trap 'exit 130' INT TERM
+    FINDINGS_DB="$WORKDIR/findings.tsv"
+    EVIDENCE_DB="$WORKDIR/evidence.tsv"
+    : > "$FINDINGS_DB"; : > "$EVIDENCE_DB"
+
+    init_context
 
     # Running the audit as a plain pipeline (rather than `exec > >(tee ...)`)
     # guarantees all output is flushed before we continue.
-    run_audit 2>&1 | tee "$tmp"
-    rc=${PIPESTATUS[0]}
-
-    # Save a colour-free copy of the report.
-    if sed $'s/\033\\[[0-9;]*m//g' "$tmp" > "$OUTPUT_FILE"; then
-        [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER" "$OUTPUT_FILE" 2>/dev/null
-        echo "[*] Report saved to: ${OUTPUT_FILE}"
+    local raw="$WORKDIR/report.raw" rc
+    if [ "$QUIET" = true ]; then
+        run_audit > "$raw" 2>&1
+        rc=$?
     else
-        echo "Error: could not write report to ${OUTPUT_FILE}" >&2
+        run_audit 2>&1 | tee "$raw"
+        rc=${PIPESTATUS[0]}
     fi
 
+    # Save a colour-free copy of the report.
+    if ! sed $'s/\033\\[[0-9;]*m//g' "$raw" > "$OUTPUT_FILE" 2>/dev/null; then
+        echo "Error: could not write report to ${OUTPUT_FILE}" >&2
+        exit 1
+    fi
+
+    local written="$OUTPUT_FILE" base="${OUTPUT_FILE%.txt}"
+    [ "$WANT_JSON" = true ] && write_json "${base}.json" && written="${written} ${base}.json"
+    [ "$WANT_CSV" = true ] && write_csv "${base}.csv" && written="${written} ${base}.csv"
+    if [ "$WANT_HTML" = true ]; then
+        # Counters live in the audit subshell; recompute them for the HTML header.
+        CRITICAL_COUNT=$(grep -c $'\tCRITICAL\t' "$FINDINGS_DB")
+        HIGH_COUNT=$(grep -c $'\tHIGH\t' "$FINDINGS_DB")
+        MEDIUM_COUNT=$(grep -c $'\tMEDIUM\t' "$FINDINGS_DB")
+        LOW_COUNT=$(grep -c $'\tLOW\t' "$FINDINGS_DB")
+        write_html "${base}.html" "$OUTPUT_FILE" && written="${written} ${base}.html"
+    fi
+
+    local f
+    for f in $written; do
+        [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER" "$f" 2>/dev/null
+        [ "$QUIET" = true ] || echo "[*] Saved: $f"
+    done
     exit "$rc"
 }
 
